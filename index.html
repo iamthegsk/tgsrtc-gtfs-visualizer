@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>TGSRTC GTFS Visualizer</title>
+    
+    <!-- React & DOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Tailwind -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Leaflet CSS & JS -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin=""/>
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin=""></script>
+
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <style>
+        body { margin: 0; padding: 0; background-color: #f3f4f6; }
+        #root { height: 100vh; display: flex; flex-direction: column; }
+        .leaflet-container { height: 100%; width: 100%; z-index: 10; }
+        
+        /* Custom Scrollbar */
+        ::-webkit-scrollbar { width: 8px; }
+        ::-webkit-scrollbar-track { background: #f1f1f1; }
+        ::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 4px; }
+        ::-webkit-scrollbar-thumb:hover { background: #94a3b8; }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useMemo, useRef } = React;
+
+        // --- Robust CSV Parser ---
+        // Handles quoted fields containing commas (e.g., "Stop Name, Landmark")
+        const parseCSV = (text) => {
+            const lines = text.split('\n').filter(l => l.trim() !== '');
+            if (lines.length < 2) return [];
+
+            // Helper to split CSV line respecting quotes
+            const splitLine = (line) => {
+                const result = [];
+                let start = 0;
+                let inQuotes = false;
+                for (let i = 0; i < line.length; i++) {
+                    if (line[i] === '"') {
+                        inQuotes = !inQuotes;
+                    } else if (line[i] === ',' && !inQuotes) {
+                        result.push(line.substring(start, i));
+                        start = i + 1;
+                    }
+                }
+                result.push(line.substring(start));
+                return result.map(val => val.trim().replace(/^"|"$/g, '').replace(/""/g, '"'));
+            };
+
+            const headers = splitLine(lines[0]);
+            const data = [];
+
+            for (let i = 1; i < lines.length; i++) {
+                const currentline = splitLine(lines[i]);
+                if (currentline.length === headers.length) {
+                    const obj = {};
+                    for (let j = 0; j < headers.length; j++) {
+                        obj[headers[j]] = currentline[j];
+                    }
+                    data.push(obj);
+                }
+            }
+            return data;
+        };
+
+        // --- Components ---
+
+        const FileUploader = ({ label, onFileLoaded, requiredFile }) => {
+            const [status, setStatus] = useState('idle'); // idle, loading, done
+
+            const handleFile = (e) => {
+                const file = e.target.files[0];
+                if (!file) return;
+
+                // Loose check for filename to allow variations but warn user
+                if (!file.name.includes(requiredFile.replace('.txt','')) && !confirm(`You uploaded ${file.name}, but we expected ${requiredFile}. Continue?`)) {
+                    return;
+                }
+
+                setStatus('loading');
+                const reader = new FileReader();
+                reader.onload = (evt) => {
+                    setTimeout(() => { // Small delay to allow UI render
+                        try {
+                            const parsed = parseCSV(evt.target.result);
+                            onFileLoaded(parsed);
+                            setStatus('done');
+                        } catch (err) {
+                            console.error(err);
+                            alert("Error parsing CSV. Check console for details.");
+                            setStatus('idle');
+                        }
+                    }, 50);
+                };
+                reader.readAsText(file);
+            };
+
+            return (
+                <div className="mb-3">
+                    <label className="block text-xs font-semibold text-gray-600 mb-1">{label} ({requiredFile})</label>
+                    <div className="flex items-center gap-2">
+                        <input 
+                            type="file" 
+                            accept=".txt,.csv"
+                            onChange={handleFile}
+                            className="block w-full text-sm text-slate-500
+                            file:mr-4 file:py-2 file:px-4
+                            file:rounded-full file:border-0
+                            file:text-xs file:font-semibold
+                            file:bg-blue-50 file:text-blue-700
+                            hover:file:bg-blue-100"
+                        />
+                        {status === 'done' && <i data-lucide="check-circle" className="w-5 h-5 text-green-500"></i>}
+                        {status === 'loading' && <i data-lucide="loader-2" className="w-5 h-5 text-blue-500 animate-spin"></i>}
+                    </div>
+                </div>
+            );
+        };
+
+        const StatCard = ({ title, value, color }) => (
+            <div className={`bg-white p-3 rounded-lg shadow-sm border-l-4 ${color}`}>
+                <div className="text-xs text-gray-500 uppercase">{title}</div>
+                <div className="text-lg font-bold text-gray-800">{value}</div>
+            </div>
+        );
+
+        const App = () => {
+            // Data State
+            const [stopsData, setStopsData] = useState([]);
+            const [routesData, setRoutesData] = useState([]);
+            const [tripsData, setTripsData] = useState([]);
+            const [stopTimesData, setStopTimesData] = useState([]);
+
+            // UI State
+            const [selectedRouteId, setSelectedRouteId] = useState('');
+            const [searchTerm, setSearchTerm] = useState('');
+            const [mapInstance, setMapInstance] = useState(null);
+            const [layerGroup, setLayerGroup] = useState(null);
+            const [isLoadingMap, setIsLoadingMap] = useState(false);
+
+            // Initialize Icons
+            useEffect(() => {
+                lucide.createIcons();
+            }, []);
+
+            // Initialize Map
+            useEffect(() => {
+                if (!document.getElementById('map') || mapInstance) return;
+
+                const map = L.map('map').setView([17.3850, 78.4867], 11); // Center on Hyderabad
+                
+                L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    attribution: '&copy; OpenStreetMap contributors'
+                }).addTo(map);
+
+                const lg = L.layerGroup().addTo(map);
+                setLayerGroup(lg);
+                setMapInstance(map);
+
+                return () => {
+                    map.remove();
+                };
+            }, []);
+
+            // Computed: Processed Routes List
+            // 1. Sort alphanumerically
+            // 2. Format labels to avoid "2c-2c" redundancy
+            const processedRoutes = useMemo(() => {
+                if (!routesData.length) return [];
+                
+                return routesData
+                    .map(r => ({
+                        id: r.route_id,
+                        // Fix for duplicate name display:
+                        label: (r.route_short_name === r.route_long_name) 
+                            ? r.route_short_name 
+                            : `${r.route_short_name} - ${r.route_long_name}`,
+                        searchStr: `${r.route_short_name} ${r.route_long_name}`.toLowerCase()
+                    }))
+                    .sort((a, b) => {
+                        return a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: 'base' });
+                    });
+            }, [routesData]);
+
+            // Filtered Routes for Dropdown based on Search
+            const filteredRoutes = useMemo(() => {
+                if (!searchTerm) return processedRoutes;
+                return processedRoutes.filter(r => r.searchStr.includes(searchTerm.toLowerCase()));
+            }, [processedRoutes, searchTerm]);
+
+
+            // Helper: Find route path
+            const generateRoutePath = () => {
+                if (!selectedRouteId || !tripsData.length || !stopTimesData.length) return;
+
+                setIsLoadingMap(true);
+
+                // Use setTimeout to allow UI update before heavy calculation
+                setTimeout(() => {
+                    // 1. Find a trip associated with this route
+                    // We take the first one found to visualize the "standard" path
+                    const trip = tripsData.find(t => t.route_id === selectedRouteId);
+                    
+                    if (!trip) {
+                        alert("No trips found for this route.");
+                        setIsLoadingMap(false);
+                        return;
+                    }
+
+                    // 2. Get all stop times for this trip
+                    const relevantStopTimes = stopTimesData
+                        .filter(st => st.trip_id === trip.trip_id)
+                        .sort((a, b) => parseInt(a.stop_sequence) - parseInt(b.stop_sequence));
+
+                    // 3. Map to lat/lon
+                    const pathCoordinates = [];
+                    const stopMarkers = [];
+
+                    relevantStopTimes.forEach(st => {
+                        const stopInfo = stopsData.find(s => s.stop_id === st.stop_id);
+                        if (stopInfo) {
+                            const lat = parseFloat(stopInfo.stop_lat);
+                            const lon = parseFloat(stopInfo.stop_lon);
+                            pathCoordinates.push([lat, lon]);
+                            stopMarkers.push({
+                                lat, lon, 
+                                name: stopInfo.stop_name, 
+                                seq: st.stop_sequence
+                            });
+                        }
+                    });
+
+                    // 4. Draw on Map
+                    if (layerGroup && mapInstance) {
+                        layerGroup.clearLayers();
+
+                        // Draw Line
+                        if (pathCoordinates.length > 0) {
+                            const polyline = L.polyline(pathCoordinates, { color: '#ef4444', weight: 4 }).addTo(layerGroup);
+                            mapInstance.fitBounds(polyline.getBounds());
+                        }
+
+                        // Draw Stops
+                        stopMarkers.forEach(m => {
+                            L.circleMarker([m.lat, m.lon], {
+                                radius: 6,
+                                fillColor: "#3b82f6",
+                                color: "#fff",
+                                weight: 2,
+                                opacity: 1,
+                                fillOpacity: 0.8
+                            })
+                            .bindPopup(`<b>${m.name}</b><br>Seq: ${m.seq}`)
+                            .addTo(layerGroup);
+                        });
+                    }
+                    setIsLoadingMap(false);
+                }, 50);
+            };
+
+            // Effect: Render initial stops (preview) when stops are loaded but no route selected
+            useEffect(() => {
+                if (stopsData.length > 0 && !selectedRouteId && layerGroup) {
+                    layerGroup.clearLayers();
+                    
+                    // Optimization: Only show first 1000 stops to avoid browser crash on huge datasets
+                    const limit = 1000;
+                    stopsData.slice(0, limit).forEach(stop => {
+                        const lat = parseFloat(stop.stop_lat);
+                        const lon = parseFloat(stop.stop_lon);
+                        
+                        if (!isNaN(lat) && !isNaN(lon)) {
+                            L.circleMarker([lat, lon], {
+                                radius: 2,
+                                fillColor: "#64748b",
+                                color: "transparent", // No border for performance
+                                fillOpacity: 0.6
+                            }).addTo(layerGroup);
+                        }
+                    });
+                }
+            }, [stopsData, selectedRouteId, layerGroup]);
+
+            // Effect: Trigger route drawing when selection changes
+            useEffect(() => {
+                if (selectedRouteId) {
+                    generateRoutePath();
+                }
+            }, [selectedRouteId]);
+
+            const isReadyToRoute = routesData.length > 0 && tripsData.length > 0 && stopTimesData.length > 0;
+
+            return (
+                <div className="flex flex-col h-full md:flex-row">
+                    {/* Sidebar */}
+                    <div className="w-full md:w-80 bg-white shadow-xl z-20 flex flex-col h-1/3 md:h-full overflow-hidden">
+                        <div className="p-4 bg-slate-800 text-white shadow-md">
+                            <h1 className="text-xl font-bold flex items-center gap-2">
+                                <i data-lucide="map" className="w-6 h-6"></i>
+                                TGSRTC Visualizer
+                            </h1>
+                            <p className="text-xs text-slate-400 mt-1">Local Host GTFS Mapper v1.1</p>
+                        </div>
+
+                        <div className="flex-1 overflow-y-auto p-4 space-y-6">
+                            
+                            {/* Stats */}
+                            <div className="grid grid-cols-2 gap-2">
+                                <StatCard title="Stops" value={stopsData.length} color="border-blue-500" />
+                                <StatCard title="Routes" value={routesData.length} color="border-green-500" />
+                            </div>
+
+                            {/* Data Upload Section */}
+                            <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
+                                <h3 className="text-sm font-bold text-slate-700 mb-3 uppercase tracking-wider">1. Load Data</h3>
+                                <FileUploader 
+                                    label="Stops Data" 
+                                    requiredFile="stops.txt"
+                                    onFileLoaded={setStopsData} 
+                                />
+                                <FileUploader 
+                                    label="Routes Data" 
+                                    requiredFile="routes.txt"
+                                    onFileLoaded={setRoutesData} 
+                                />
+                                <FileUploader 
+                                    label="Trips Data" 
+                                    requiredFile="trips.txt"
+                                    onFileLoaded={setTripsData} 
+                                />
+                                <FileUploader 
+                                    label="Stop Times Data" 
+                                    requiredFile="stop_times.txt"
+                                    onFileLoaded={setStopTimesData} 
+                                />
+                            </div>
+
+                            {/* Controls */}
+                            <div className="bg-slate-50 p-4 rounded-lg border border-slate-200">
+                                <h3 className="text-sm font-bold text-slate-700 mb-3 uppercase tracking-wider">2. Controls</h3>
+                                
+                                {!isReadyToRoute ? (
+                                    <div className="text-sm text-amber-600 bg-amber-50 p-2 rounded border border-amber-200">
+                                        Please upload all files to enable route filtering.
+                                    </div>
+                                ) : (
+                                    <div className="space-y-3">
+                                        <div>
+                                            <label className="block text-xs font-semibold text-gray-600 mb-1">Search Route</label>
+                                            <input 
+                                                type="text"
+                                                placeholder="e.g. 107, 2C..."
+                                                className="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                                                value={searchTerm}
+                                                onChange={(e) => setSearchTerm(e.target.value)}
+                                            />
+                                        </div>
+
+                                        <div>
+                                            <label className="block text-xs font-semibold text-gray-600 mb-1">Select Route ({filteredRoutes.length})</label>
+                                            <select 
+                                                className="w-full p-2 border border-gray-300 rounded text-sm focus:ring-2 focus:ring-blue-500 outline-none"
+                                                onChange={(e) => setSelectedRouteId(e.target.value)}
+                                                value={selectedRouteId}
+                                            >
+                                                <option value="">-- Select a Route --</option>
+                                                {filteredRoutes.map(route => (
+                                                    <option key={route.id} value={route.id}>
+                                                        {route.label}
+                                                    </option>
+                                                ))}
+                                            </select>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="p-4 border-t text-xs text-gray-400 text-center">
+                            Processes data locally. No upload.
+                        </div>
+                    </div>
+
+                    {/* Map Area */}
+                    <div className="flex-1 relative bg-gray-100">
+                        {isLoadingMap && (
+                            <div className="absolute inset-0 bg-black/20 z-[1000] flex items-center justify-center backdrop-blur-[1px]">
+                                <div className="bg-white p-4 rounded shadow-lg flex items-center gap-3">
+                                    <i data-lucide="loader" className="animate-spin text-blue-600"></i>
+                                    <span className="font-semibold text-gray-700">Calculating Path...</span>
+                                </div>
+                            </div>
+                        )}
+                        <div id="map" className="h-full w-full"></div>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+</body>
+</html>
